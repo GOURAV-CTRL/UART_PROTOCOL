@@ -6,10 +6,9 @@
 //   rx_valid  : 1-clock pulse per frame (also pulsed on a framing error)
 //   frame_err : 1-clock pulse together with rx_valid when the stop bit was 0
 //
-// After the start edge it counts OVERSAMPLE/2 ticks to the middle of the start
-// bit (rejects glitches), then OVERSAMPLE ticks per bit to sample each bit centre.
-// rx goes through a 2-flop synchronizer. DATA_BITS must be >= 2.
-// -----------------------------------------------------------------------------
+
+//
+
 module uart_rx #(
     parameter DATA_BITS  = 8,
     parameter OVERSAMPLE = 16
@@ -22,8 +21,6 @@ module uart_rx #(
     output reg                  rx_valid,
     output reg                  frame_err
 );
-
-  
 
     // ---------------- FSM ----------------
     localparam [1:0] S_IDLE  = 2'd0,
@@ -50,9 +47,10 @@ module uart_rx #(
             frame_err <= 1'b0;
 
             case (state)
-            S_IDLE: 
+            S_IDLE: begin
                 os_cnt <= 0;
-                state  <= S_START;
+                if (!rx)                      // falling edge = start bit
+                    state <= S_START;
             end
 
             S_START: if (rx_tick) begin
@@ -70,7 +68,7 @@ module uart_rx #(
             S_DATA: if (rx_tick) begin
                 if (os_cnt == OVERSAMPLE - 1) begin     // middle of data bit
                     os_cnt <= 0;
-                    shreg  <= {rx_s, shreg[DATA_BITS-1:1]};   // LSB first
+                    shreg  <= {rx, shreg[DATA_BITS-1:1]};   // LSB first
                     if (bit_idx == DATA_BITS - 1) state <= S_STOP;
                     else                          bit_idx <= bit_idx + 1;
                 end else os_cnt <= os_cnt + 1;
