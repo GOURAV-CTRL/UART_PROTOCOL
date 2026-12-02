@@ -9,6 +9,7 @@
 //   step 4 : TemplateNum       -> ack (count appears on ack_page_id)
 //
 // Stops early (seq_ok = 0) on timeout, malformed ack or ack_code != 00.
+// Malformed = bad header/PID, Length outside 3..23, framing error or bad checksum.
 // Talks to uart_tx (tx_data/tx_start/tx_busy/tx_done) and
 // uart_rx (rx_data/rx_valid/frame_err) as in the spec block diagram.
 // -----------------------------------------------------------------------------
@@ -56,7 +57,7 @@ module r307_cmd_layer #(
 
     function [7:0] pkt_byte;
         input [2:0] s;
-        input [4:0] i;
+        input [4:0] i; //index in terms of bytes
         case (s)
             3'd0: case (i)   // EF01 FFFFFFFF 01 0007 13 00000000 001B
                 0:pkt_byte=8'hEF; 1:pkt_byte=8'h01; 2:pkt_byte=8'hFF; 3:pkt_byte=8'hFF;
@@ -101,7 +102,30 @@ module r307_cmd_layer #(
     reg [4:0]  tx_idx;                   // byte index being sent
     reg [4:0]  rx_idx;                   // byte index being received
     reg [7:0]  len_lo;                   // ack Length (low byte)
-    reg [25:0] to_cnt;                   // timeout counter
+    reg [31:0] to_cnt;                   // timeout counter (FIX: was 26 bits,
+                                         // overflowed for TIMEOUT_CLKS > 2^26)
+    reg [15:0] csum;                     // running checksum PID..last data byte
+    reg [7:0]  chk_hi;                   // received checksum high byte
+
+    // index of the last ack byte (checksum low byte) = 8 + Length
+    wire [4:0] last_idx = 5'd8 + len_lo[4:0];
+
+    // ---- malformed-byte check (FIX: adds Length and checksum validation) ----
+    reg ack_bad;
+    always @(*) begin
+        ack_bad = frame_err;
+        case (rx_idx)
+            5'd0: if (rx_data != 8'hEF) ack_bad = 1'b1;   // header
+            5'd1: if (rx_data != 8'h01) ack_bad = 1'b1;
+            5'd6: if (rx_data != 8'h07) ack_bad = 1'b1;   // PID = ack
+            5'd7: if (rx_data != 8'h00) ack_bad = 1'b1;   // Length high
+            5'd8: if (rx_data < 8'd3 || rx_data > 8'd23)  // 3..23 fits 5-bit idx
+                      ack_bad = 1'b1;
+            default: ;
+        endcase
+        if (rx_idx > 5'd8 && rx_idx == last_idx && {chk_hi, rx_data} != csum)
+            ack_bad = 1'b1;                                // checksum mismatch
+    end
 
     always @(posedge clk) begin
         if (rst) begin
@@ -120,7 +144,9 @@ module r307_cmd_layer #(
             tx_idx      <= 5'd0;
             rx_idx      <= 5'd0;
             len_lo      <= 8'h00;
-            to_cnt      <= 26'd0;
+            to_cnt      <= 32'd0;
+            csum        <= 16'h0000;
+            chk_hi      <= 8'h00;
         end else begin
             // defaults: one-clock pulses
             tx_start <= 1'b0;
@@ -155,7 +181,7 @@ module r307_cmd_layer #(
                     if (tx_idx == pkt_len(step) - 5'd1) begin
                         // whole packet sent -> go listen for the ack
                         rx_idx      <= 5'd0;
-                        to_cnt      <= 26'd0;
+                        to_cnt      <= 32'd0;
                         ack_page_id <= 16'h0000;
                         ack_score   <= 16'h0000;
                         state       <= S_WAIT_ACK;
@@ -169,13 +195,10 @@ module r307_cmd_layer #(
             // ------------------------------------------------ receive the ack
             S_WAIT_ACK: begin
                 if (rx_valid) begin
-                    to_cnt <= 26'd0;                       // restart on every byte
+                    to_cnt <= 32'd0;                       // restart on every byte
                     rx_idx <= rx_idx + 5'd1;
 
-                    if (frame_err ||
-                        (rx_idx == 5'd0 && rx_data != 8'hEF) ||
-                        (rx_idx == 5'd1 && rx_data != 8'h01) ||
-                        (rx_idx == 5'd6 && rx_data != 8'h07)) begin
+                    if (ack_bad) begin
                         // malformed: ack_ok = 0, ack_timeout = 0
                         ack_ok <= 1'b0;
                         state  <= S_DONE;
@@ -189,8 +212,18 @@ module r307_cmd_layer #(
                             5'd13: if (len_lo >= 8'd7) ack_score[7:0]    <= rx_data;
                             default: ;
                         endcase
-                        // last byte index = 8 + Length (checksum low byte)
-                        if (rx_idx > 5'd8 && rx_idx == 5'd8 + len_lo[4:0]) begin
+
+                        // checksum = 16-bit sum of PID, Length, Code, Data
+                        if (rx_idx == 5'd6)
+                            csum <= {8'h00, rx_data};
+                        else if (rx_idx == 5'd7 || rx_idx == 5'd8 ||
+                                 (rx_idx > 5'd8 && rx_idx < last_idx - 5'd1))
+                            csum <= csum + {8'h00, rx_data};
+                        else if (rx_idx > 5'd8 && rx_idx == last_idx - 5'd1)
+                            chk_hi <= rx_data;
+
+                        // last byte (checksum low) -> ack complete and verified
+                        if (rx_idx > 5'd8 && rx_idx == last_idx) begin
                             ack_ok <= 1'b1;
                             state  <= S_CHECK;
                         end
@@ -200,7 +233,7 @@ module r307_cmd_layer #(
                     ack_timeout <= 1'b1;
                     state       <= S_DONE;
                 end else begin
-                    to_cnt <= to_cnt + 26'd1;
+                    to_cnt <= to_cnt + 32'd1;
                 end
             end
 
