@@ -23,10 +23,13 @@ module uart_bd #(
     output reg  rx_tick       // -> uart_rx
 );
 
-    localparam integer TX_DIV = (CLK_FREQ_HZ ) / BAUD_RATE;
-    localparam integer RX_DIV = (CLK_FREQ_HZ ) / (BAUD_RATE*OVERSAMPLE);
-    localparam integer TX_W   = $clog2(TX_DIV);
-    localparam integer RX_W   = $clog2(RX_DIV);
+    // FIX: rounded division (the header promised round(), the code truncated:
+    //      RX_DIV was 108, not 109) and counter widths that never collapse to 0
+    localparam integer TX_DIV = (CLK_FREQ_HZ + BAUD_RATE/2) / BAUD_RATE;
+    localparam integer RX_DIV = (CLK_FREQ_HZ + (BAUD_RATE*OVERSAMPLE)/2)
+                                / (BAUD_RATE*OVERSAMPLE);
+    localparam integer TX_W   = (TX_DIV > 1) ? $clog2(TX_DIV) : 1;
+    localparam integer RX_W   = (RX_DIV > 1) ? $clog2(RX_DIV) : 1;
 
     reg [TX_W-1:0] tx_cnt;
     reg [RX_W-1:0] rx_cnt;
